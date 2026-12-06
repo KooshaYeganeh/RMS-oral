@@ -1,6 +1,6 @@
 #!/bin/bash
 # build-deb.sh - One-step DEB build for RMS Oral App
-# Tested layout: root app.py + clinical/ models/ utils/ static/ templates/ screenshots/
+# Tested layout: root appv2.py + clinical/ models/ utils/ static/ templates/ screenshots/
 
 set -e
 
@@ -9,7 +9,7 @@ GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; BLUE='\033[0;34m'; NC
 
 # ---------------- Configuration ----------------
 APP_NAME="rms-oral"
-VERSION="1.0.0"
+VERSION="2.0.0"
 RELEASE="1"
 MAINTAINER="KYGnus <kygnus.co@proton.me>"
 DESCRIPTION="RMS Oral - AI-powered oral lesion classification using deep learning"
@@ -53,7 +53,7 @@ mkdir -p "${PKG_DIR}" "${DEBIAN_DIR}"
 # ---------------- Stage sources ----------------
 echo -e "${YELLOW}📦 Staging sources...${NC}"
 
-for f in app.py config.py requirements.txt; do
+for f in appv2.py config.py requirements.txt; do
     if [ ! -e "$f" ]; then
         echo -e "${RED}❌ Missing required file: $f${NC}"
         exit 1
@@ -82,7 +82,7 @@ copy_tree() {
              "$src" "${APP_DIR}/"
 }
 
-copy_tree app.py
+copy_tree appv2.py
 copy_tree config.py
 copy_tree LICENSE
 copy_tree README.md
@@ -277,10 +277,10 @@ cat > /usr/bin/${APP_NAME} << 'LAUNCHER'
 cd /usr/share/${APP_NAME}
 export PYTHONPATH=/usr/share/${APP_NAME}
 source venv/bin/activate
-export FLASK_APP=app.py
+export FLASK_APP=appv2.py
 export FLASK_ENV=production
 export RMS_ORAL_CONFIG=/etc/${APP_NAME}/config.py
-exec python app.py "\$@"
+exec python appv2.py "\$@"
 LAUNCHER
 chmod 755 /usr/bin/${APP_NAME}
 
@@ -296,11 +296,11 @@ User=root
 Group=root
 WorkingDirectory=/usr/share/${APP_NAME}
 Environment="PATH=/usr/share/${APP_NAME}/venv/bin:/usr/local/bin:/usr/bin:/bin"
-Environment="FLASK_APP=app.py"
+Environment="FLASK_APP=appv2.py"
 Environment="FLASK_ENV=production"
 Environment="RMS_ORAL_CONFIG=/etc/${APP_NAME}/config.py"
 Environment="PYTHONPATH=/usr/share/${APP_NAME}"
-ExecStart=/usr/share/${APP_NAME}/venv/bin/python /usr/share/${APP_NAME}/app.py
+ExecStart=/usr/share/${APP_NAME}/venv/bin/python /usr/share/${APP_NAME}/appv2.py
 Restart=always
 RestartSec=10
 StandardOutput=append:/var/log/${APP_NAME}/access.log
@@ -492,7 +492,7 @@ echo -e "${YELLOW}🔨 Running dpkg-deb...${NC}"
 chown -R root:root "${PKG_DIR}" 2>/dev/null || true
 find "${PKG_DIR}" -type d -exec chmod 755 {} \;
 find "${PKG_DIR}" -type f -name "*.py" -exec chmod 644 {} \;
-chmod 755 "${PKG_DIR}/usr/share/${APP_NAME}/app.py"
+chmod 755 "${PKG_DIR}/usr/share/${APP_NAME}/appv2.py"
 chmod 755 "${PKG_DIR}/usr/lib/${APP_NAME}"/*.sh 2>/dev/null || true
 chmod 644 "${PKG_DIR}/etc/${APP_NAME}/config.py"
 chmod 755 "${DEBIAN_DIR}/postinst" "${DEBIAN_DIR}/prerm" "${DEBIAN_DIR}/postrm"
