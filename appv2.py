@@ -21,17 +21,18 @@ import uuid
 import base64
 import io
 import traceback
-import warnings
-from datetime import datetime
+import logging
+import threading
+from datetime import datetime, timezone
 
 import numpy as np
 import torch
 from flask import Flask, request, jsonify, render_template
-from PIL import Image
+from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.utils import secure_filename
-from huggingface_hub import hf_hub_download, list_repo_files
+from pathlib import Path
+import json
 
-warnings.filterwarnings("ignore")
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
@@ -39,22 +40,49 @@ from clinical.decision_engine import ClinicalDecisionEngine
 from clinical.safety import SafetyChecker
 from utils.image_quality import ImageQualityAssessor
 
-torch.set_num_threads(2)
-torch.set_num_interop_threads(1)
+# Keep CPU thread usage predictable on workstation and low-resource deployments.
+try:
+    torch.set_num_threads(max(1, int(os.environ.get("TORCH_NUM_THREADS", "2"))))
+    torch.set_num_interop_threads(max(1, int(os.environ.get("TORCH_NUM_INTEROP_THREADS", "1"))))
+except RuntimeError:
+    pass  # PyTorch may already have initialized its thread pools.
+
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("rms_oral")
 
 
 app = Flask(__name__)
 app.config["UPLOAD_FOLDER"] = Config.UPLOAD_FOLDER
-app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25 MB
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+app.config["JSON_SORT_KEYS"] = False
+app.config["MAX_IMAGE_PIXELS"] = int(os.environ.get("MAX_IMAGE_PIXELS", "40000000"))
 os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
 ALLOWED_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
-HF_TOKEN = os.environ.get("HF_TOKEN")  # needed for the gated lesion classifier
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models"
+DEVICE = os.environ.get("RMS_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+if DEVICE.startswith("cuda") and not torch.cuda.is_available():
+    logger.warning("CUDA requested but unavailable; falling back to CPU")
+    DEVICE = "cpu"
+
+APP_VERSION = os.environ.get("RMS_APP_VERSION", "development")
+OPG_IMAGE_SIZE = int(os.environ.get("OPG_IMAGE_SIZE", "1024"))
+OPG_CONFIDENCE = float(os.environ.get("OPG_CONFIDENCE", "0.25"))
+PRELOAD_OPG_MODELS = os.environ.get("PRELOAD_OPG_MODELS", "default").lower()
+
+YOLO11N_WEIGHTS = MODELS_DIR / "opg" / "yolo11n" / "best.pt"
+YOLO26M_WEIGHTS = MODELS_DIR / "opg" / "yolo26m" / "best.pt"
+EFFICIENTNET_DIR = MODELS_DIR / "intraoral" / "efficientnet-b3" / "EfficientNet-B3" / "pooled"
+VIT_DIR = MODELS_DIR / "intraoral" / "vit-base" / "ViT-Base" / "pooled"
 
 RESEARCH_DISCLAIMER = (
     "Research/educational use only. Models are not clinically validated and "
-    "carry non-commercial licenses (CC BY-NC 4.0 / AGPL-3.0). Findings must be "
+    "have different license obligations (including CC BY-NC 4.0 and AGPL-3.0); verify each model and dataset license before commercial deployment. Findings must be "
     "confirmed by a qualified clinician."
 )
 
@@ -66,67 +94,95 @@ decision_engine = ClinicalDecisionEngine()
 # ======================================================================
 # Model: YOLO OPG detectors
 # ======================================================================
+# Model: local YOLO OPG detectors
+# ======================================================================
 class OPGDetector:
-    """Ultralytics detector pulled from the HF Hub. Loads lazily."""
+    """Ultralytics detector loaded from a local checkpoint."""
 
-    def __init__(self, key, repo_id, filename=None, license_="", imgsz=1024,
+    def __init__(self, key, weights_path, license_="", imgsz=1024,
                  conf=0.25, description=""):
         self.key = key
-        self.repo_id = repo_id
-        self.filename = filename
+        self.weights_path = Path(weights_path)
         self.license = license_
         self.imgsz = imgsz
         self.conf = conf
         self.description = description
         self.model = None
         self.load_error = None
+        self._load_lock = threading.RLock()
+        self._inference_lock = threading.RLock()
+        self.loaded_at = None
+        self.model_task = None
+        self.class_names = None
 
     def _resolve_weights(self):
-        if self.filename:
-            return hf_hub_download(self.repo_id, self.filename, token=HF_TOKEN)
-        # Auto-discover: prefer best.pt, then any .pt, then .onnx
-        files = list_repo_files(self.repo_id, token=HF_TOKEN)
-        for pred in (lambda f: f.endswith("best.pt"),
-                     lambda f: f.endswith(".pt"),
-                     lambda f: f.endswith(".onnx")):
-            match = next((f for f in files if pred(f)), None)
-            if match:
-                return hf_hub_download(self.repo_id, match, token=HF_TOKEN)
-        raise FileNotFoundError(f"No weights (.pt/.onnx) found in {self.repo_id}")
+        path = self.weights_path
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        path = path.resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Local weights not found for {self.key}: {path}")
+        if path.stat().st_size == 0:
+            raise RuntimeError(f"Checkpoint is empty: {path}")
+        return str(path)
 
-    def load(self):
-        if self.model is not None or self.load_error:
+    def load(self, retry=False):
+        """Thread-safe, local-only checkpoint loading. Never downloads weights."""
+        with self._load_lock:
+            if self.model is not None:
+                return True
+            if self.load_error and not retry:
+                return False
+            try:
+                from ultralytics import YOLO
+                path = self._resolve_weights()
+                logger.info("Loading %s checkpoint: %s", self.key, path)
+                model = YOLO(path)
+                task = getattr(model, "task", None)
+                if task != "detect":
+                    raise RuntimeError(f"{self.key}: expected detection checkpoint, got task={task!r}")
+                self.model = model
+                self.model_task = task
+                self.class_names = model.names
+                self.loaded_at = datetime.now(timezone.utc).isoformat()
+                self.load_error = None
+                logger.info("%s ready: task=%s classes=%s", self.key, task, self.class_names)
+            except Exception as exc:
+                self.model = None
+                self.load_error = f"{type(exc).__name__}: {exc}"
+                logger.exception("Failed to load %s", self.key)
             return self.model is not None
-        try:
-            from ultralytics import YOLO
-            print(f"[{self.key}] loading from {self.repo_id} ...")
-            self.model = YOLO(self._resolve_weights())
-            print(f"[{self.key}] ready. classes: {self.model.names}")
-        except Exception as e:  # keep the app alive if one model fails
-            self.load_error = str(e)
-            print(f"[{self.key}] FAILED: {e}")
-        return self.model is not None
 
     def detect(self, image, conf=None):
         if not self.load():
             raise RuntimeError(f"{self.key} unavailable: {self.load_error}")
-        results = self.model.predict(
-            source=np.array(image), imgsz=self.imgsz,
-            conf=conf if conf is not None else self.conf,
-            device=DEVICE, verbose=False,
-        )
+        threshold = self.conf if conf is None else float(conf)
+        if not 0.0 < threshold < 1.0:
+            raise ValueError("Confidence threshold must be between 0 and 1")
+        # Ultralytics predictors share mutable state; serialize calls per model.
+        with self._inference_lock:
+            results = self.model.predict(
+                source=np.asarray(image.convert("RGB")),
+                imgsz=self.imgsz,
+                conf=threshold,
+                device=DEVICE,
+                verbose=False,
+                save=False,
+                stream=False,
+            )
         r = results[0]
         names = self.model.names
         dets = []
         if r.boxes is not None:
             for box in r.boxes:
-                cls = int(box.cls)
+                cls = int(box.cls.item())
+                class_name = names.get(cls, str(cls)) if isinstance(names, dict) else names[cls]
                 dets.append({
                     "model": self.key,
                     "class_id": cls,
-                    "class_name": names[cls],
-                    "confidence": round(float(box.conf), 4),
-                    "bbox": [round(v, 1) for v in box.xyxy.cpu().numpy()[0].tolist()],
+                    "class_name": class_name,
+                    "confidence": round(float(box.conf.item()), 4),
+                    "bbox": [round(v, 1) for v in box.xyxy.detach().cpu().numpy()[0].tolist()],
                 })
         dets.sort(key=lambda d: d["confidence"], reverse=True)
         return dets, r
@@ -135,32 +191,36 @@ class OPGDetector:
         return {
             "loaded": self.model is not None,
             "error": self.load_error,
-            "repo": self.repo_id,
+            "weights": str(self.weights_path),
+            "weights_exist": self.weights_path.is_file(),
             "license": self.license,
             "description": self.description,
+            "task": self.model_task,
+            "classes": self.class_names,
+            "loaded_at": self.loaded_at,
+            "device": DEVICE,
         }
 
 
-# Repo IDs can be overridden by env vars if upstream repos move.
 OPG_MODELS = {
     "yolo11n": OPGDetector(
         key="yolo11n",
-        repo_id=os.environ.get("YOLO11N_REPO", "zengzic/dental-panoramic-detector"),
-        filename=os.environ.get("YOLO11N_FILE"),  # None = auto-discover
+        weights_path=YOLO11N_WEIGHTS,
         license_="CC BY-NC 4.0",
-        imgsz=1024, conf=0.25,
-        description="Lightweight (5.2 MB): caries, periapical lesions, impacted teeth. mAP50 ~62.2%.",
+        imgsz=OPG_IMAGE_SIZE, conf=OPG_CONFIDENCE,
+        description="Local YOLO11n panoramic dental X-ray detector.",
     ),
     "yolo26m": OPGDetector(
         key="yolo26m",
-        repo_id=os.environ.get("YOLO26M_REPO", "EuricoGVP/YOLO26_Dental_Detection"),
-        filename=os.environ.get("YOLO26M_FILE"),
-        license_="AGPL-3.0 (research/education only)",
-        imgsz=1024, conf=0.25,
-        description="9 classes (OralXrays-9): apical periodontitis, decay, wisdom teeth, missing teeth, implants, crowns, bridges, restorations.",
+        weights_path=YOLO26M_WEIGHTS,
+        license_="AGPL-3.0",
+        imgsz=OPG_IMAGE_SIZE, conf=OPG_CONFIDENCE,
+        description="Local YOLO26m panoramic dental X-ray detector.",
     ),
 }
-DEFAULT_OPG_MODEL = os.environ.get("DEFAULT_OPG_MODEL", "yolo11n")
+DEFAULT_OPG_MODEL = os.environ.get("DEFAULT_OPG_MODEL", "yolo26m")
+if DEFAULT_OPG_MODEL not in OPG_MODELS:
+    raise ValueError(f"Invalid DEFAULT_OPG_MODEL={DEFAULT_OPG_MODEL!r}; choose from {list(OPG_MODELS)}")
 
 
 def annotated_b64(result):
@@ -188,6 +248,11 @@ def run_opg(image, model_choice="yolo11n", conf=None, annotate=True):
         except Exception as e:
             errors[k] = str(e)
 
+    if not any(k not in errors for k in keys):
+        raise RuntimeError("All requested OPG models failed: " + "; ".join(
+            f"{key}: {message}" for key, message in errors.items()
+        ))
+
     summary = {}
     for d in all_dets:
         key = f"{d['model']}:{d['class_name']}"
@@ -199,6 +264,7 @@ def run_opg(image, model_choice="yolo11n", conf=None, annotate=True):
         "summary": summary,
         "annotated_images": images,
         "errors": errors,
+        "models_executed": [key for key in keys if key not in errors],
         "disclaimer": RESEARCH_DISCLAIMER,
     }
 
@@ -206,91 +272,287 @@ def run_opg(image, model_choice="yolo11n", conf=None, annotate=True):
 # ======================================================================
 # Model: oral lesion classifier (intraoral photographs)
 # ======================================================================
-class OralLesionClassifier:
-    """
-    4-class classifier: healthy / benign / OPMD / cancer.
+# Models: local intraoral classifiers (EfficientNet-B3 + ViT-Base)
+# ======================================================================
+# Published output order from the upstream model card:
+# benign_lesion, cancer, healthy, opmd.
+LESION_LABELS = ["benign_lesion", "cancer", "healthy", "opmd"]
 
-    Gated repo: accept the conditions on Hugging Face and set HF_TOKEN.
-    The checkpoint layout is defined by the upstream project
-    (github.com/FerSaiyan/oral-lesion-multisource-classification). This
-    loader supports a timm state_dict and a TorchScript file; set
-    LESION_FILE / LESION_ARCH to match the checkpoint you choose.
-    """
-    LABELS = ["healthy", "benign", "opmd", "cancer"]  # verify order vs. upstream config
 
-    def __init__(self):
-        self.repo_id = os.environ.get("LESION_REPO", "Fertroll10/oral-lesions-multisource-classification")
-        self.filename = os.environ.get("LESION_FILE")  # e.g. the EfficientNet-B3 checkpoint
-        self.arch = os.environ.get("LESION_ARCH", "efficientnet_b3")  # or vit_base_patch16_224
-        self.img_size = int(os.environ.get("LESION_IMG_SIZE", "300"))  # 300 for B3, 224 for ViT-B
+def _config_value(config, *keys, default=None):
+    for key in keys:
+        value = config.get(key)
+        if value is not None:
+            return value
+    return default
+
+
+def _labels_from_config(config):
+    for key in ("class_order", "class_names", "labels", "classes"):
+        value = config.get(key)
+        if isinstance(value, list) and len(value) == 4:
+            return [str(x) for x in value]
+    class_to_idx = config.get("class_to_idx")
+    if isinstance(class_to_idx, dict) and len(class_to_idx) == 4:
+        return [label for label, _ in sorted(class_to_idx.items(), key=lambda item: int(item[1]))]
+    return list(LESION_LABELS)
+
+
+def _resize_and_pad(image, image_size):
+    """Match the upstream preprocessing: resize longest edge, then zero-pad square."""
+    image = image.convert("RGB")
+    width, height = image.size
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid image dimensions")
+    scale = float(image_size) / max(width, height)
+    new_width = max(1, int(round(width * scale)))
+    new_height = max(1, int(round(height * scale)))
+    resized = image.resize((new_width, new_height), Image.BICUBIC)
+    canvas = Image.new("RGB", (image_size, image_size), (0, 0, 0))
+    canvas.paste(resized, ((image_size - new_width) // 2, (image_size - new_height) // 2))
+    return canvas
+
+
+class enetv2(torch.nn.Module):
+    """EfficientNet wrapper matching the upstream checkpoint architecture."""
+    def __init__(self, backbone, out_dim=4, dropout_rate=0.5):
+        super().__init__()
+        try:
+            import geffnet
+        except ImportError as exc:
+            raise ImportError("EfficientNet requires geffnet; install with: pip install geffnet") from exc
+        self.enet = geffnet.create_model(backbone.replace("-", "_"), pretrained=False)
+        self.dropout = torch.nn.Dropout(float(dropout_rate))
+        in_ch = self.enet.classifier.in_features
+        self.myfc = torch.nn.Linear(in_ch, out_dim)
+        self.enet.classifier = torch.nn.Identity()
+
+    def extract(self, x):
+        return self.enet(x)
+
+    def forward(self, x):
+        x = self.extract(x)
+        if x.dim() == 4:
+            x = x.squeeze(-1).squeeze(-1)
+        return self.myfc(self.dropout(x))
+
+
+class ViTFineTuner(torch.nn.Module):
+    """ViT wrapper matching the upstream checkpoint architecture."""
+    def __init__(self, model_name="vit_base_patch16_224", out_dim=4, dropout_rate=0.5):
+        super().__init__()
+        import timm
+        self.vit_model = timm.create_model(model_name, pretrained=False)
+        if hasattr(self.vit_model, "head") and isinstance(self.vit_model.head, torch.nn.Linear):
+            num_features = self.vit_model.head.in_features
+        elif hasattr(self.vit_model, "fc") and isinstance(self.vit_model.fc, torch.nn.Linear):
+            num_features = self.vit_model.fc.in_features
+        elif getattr(self.vit_model, "num_features", 0):
+            num_features = self.vit_model.num_features
+        elif hasattr(self.vit_model, "embed_dim"):
+            num_features = self.vit_model.embed_dim
+        else:
+            raise AttributeError(f"Cannot determine feature dimension for {model_name}")
+        self.vit_model.head = torch.nn.Linear(num_features, out_dim)
+        self.dropout = torch.nn.Dropout(float(dropout_rate))
+
+    def forward(self, x):
+        features = self.vit_model.forward_features(x)
+        return self.vit_model.head(self.dropout(features[:, 0]))
+
+
+class LocalLesionModel:
+    """A local checkpoint loaded using its matching upstream architecture and config."""
+    def __init__(self, key, model_dir, expected_type, default_image_size, default_arch=None):
+        self.key = key
+        self.model_dir = Path(model_dir)
+        self.config_path = self.model_dir / "config.json"
+        self.weights_path = self.model_dir / "model.safetensors"
+        self.expected_type = expected_type
+        self.default_image_size = int(default_image_size)
+        self.default_arch = default_arch
+        self.config = {}
+        self.labels = list(LESION_LABELS)
+        self.image_size = self.default_image_size
+        self.arch = default_arch
         self.model = None
         self.load_error = None
-        self.license = "CC BY-NC 4.0 (gated)"
 
     def load(self):
         if self.model is not None or self.load_error:
             return self.model is not None
         try:
-            import timm
-            if not self.filename:
-                files = list_repo_files(self.repo_id, token=HF_TOKEN)
-                cands = [f for f in files if f.endswith((".pt", ".pth", ".bin", ".safetensors"))]
-                if not cands:
-                    raise FileNotFoundError("No checkpoint found; set LESION_FILE")
-                pref = [f for f in cands if self.arch.split("_")[0] in f.lower()]
-                self.filename = (pref or cands)[0]
-            path = hf_hub_download(self.repo_id, self.filename, token=HF_TOKEN)
+            if not self.config_path.is_file():
+                raise FileNotFoundError(f"Missing config: {self.config_path}")
+            if not self.weights_path.is_file():
+                raise FileNotFoundError(f"Missing weights: {self.weights_path}")
 
-            try:
-                model = torch.jit.load(path, map_location=DEVICE)
-            except Exception:
-                model = timm.create_model(self.arch, pretrained=False,
-                                          num_classes=len(self.LABELS))
-                if path.endswith(".safetensors"):
-                    from safetensors.torch import load_file
-                    state = load_file(path)
-                else:
-                    state = torch.load(path, map_location="cpu", weights_only=True)
-                if isinstance(state, dict) and "state_dict" in state:
-                    state = state["state_dict"]
-                state = {k.replace("module.", "", 1): v for k, v in state.items()}
-                model.load_state_dict(state, strict=False)
+            with self.config_path.open("r", encoding="utf-8") as handle:
+                self.config = json.load(handle)
+
+            model_type = str(_config_value(self.config, "model_type", default="")).lower()
+            if model_type and model_type != self.expected_type:
+                raise ValueError(
+                    f"{self.key}: config model_type={model_type!r}; expected {self.expected_type!r}"
+                )
+
+            self.labels = _labels_from_config(self.config)
+            preprocessing_cfg = self.config.get("preprocessing", {})
+            if not isinstance(preprocessing_cfg, dict):
+                preprocessing_cfg = {}
+            image_size = _config_value(
+                self.config, "img_size", "image_size", "input_size",
+                default=_config_value(
+                    preprocessing_cfg, "img_size", "image_size", "input_size",
+                    default=self.default_image_size
+                )
+            )
+            self.image_size = int(image_size)
+            dropout_rate = float(_config_value(
+                self.config, "dropout_rate", "dropout", default=0.5
+            ))
+
+            from safetensors.torch import load_file
+            state_dict = load_file(str(self.weights_path), device="cpu")
+
+            if self.expected_type == "effnet":
+                self.arch = _config_value(
+                    self.config, "enet_backbone", "backbone", default=self.default_arch
+                )
+                if not self.arch:
+                    raise ValueError("EfficientNet config does not specify enet_backbone")
+                model = enetv2(self.arch, out_dim=len(self.labels), dropout_rate=dropout_rate)
+            else:
+                self.arch = _config_value(
+                    self.config, "vit_model_name", "model_name", default=self.default_arch
+                )
+                if not self.arch:
+                    raise ValueError("ViT config does not specify vit_model_name")
+                model = ViTFineTuner(self.arch, out_dim=len(self.labels), dropout_rate=dropout_rate)
+
+            # The upstream repository specifies strict=True for these released state_dicts.
+            model.load_state_dict(state_dict, strict=True)
             self.model = model.to(DEVICE).eval()
-            print(f"[lesion] ready ({self.arch}, {self.filename})")
-        except Exception as e:
-            self.load_error = str(e)
-            print(f"[lesion] FAILED: {e}")
+            print(
+                f"[{self.key}] ready: arch={self.arch}, "
+                f"image_size={self.image_size}, labels={self.labels}"
+            )
+        except Exception as exc:
+            self.load_error = str(exc)
+            print(f"[{self.key}] FAILED: {exc}")
         return self.model is not None
 
-    def _preprocess(self, image):
-        img = image.resize((self.img_size, self.img_size), Image.BICUBIC)
-        x = np.asarray(img, dtype=np.float32) / 255.0
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    def preprocess(self, image):
+        padded = _resize_and_pad(image, self.image_size)
+        x = np.asarray(padded, dtype=np.float32) / 255.0
+        preprocessing = self.config.get("preprocessing", {})
+        if not isinstance(preprocessing, dict):
+            preprocessing = {}
+        normalization = preprocessing.get("normalization", {})
+        if not isinstance(normalization, dict):
+            normalization = {}
+        # Support both flat and nested config layouts used by model exporters.
+        mean = normalization.get("mean", preprocessing.get(
+            "mean", self.config.get("mean", [0.485, 0.456, 0.406])
+        ))
+        std = normalization.get("std", preprocessing.get(
+            "std", self.config.get("std", [0.229, 0.224, 0.225])
+        ))
+        mean = np.asarray(mean, dtype=np.float32).reshape(1, 1, 3)
+        std = np.asarray(std, dtype=np.float32).reshape(1, 1, 3)
+        if np.any(std == 0):
+            raise ValueError(f"{self.key}: config contains zero standard deviation")
         x = (x - mean) / std
         return torch.from_numpy(x.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
     @torch.no_grad()
     def predict(self, image):
         if not self.load():
-            raise RuntimeError(f"Lesion classifier unavailable: {self.load_error}")
-        probs = torch.softmax(self.model(self._preprocess(image)), dim=1)[0].cpu().numpy()
-        order = np.argsort(-probs)
-        top = int(order[0])
-        entropy = float(-(probs * np.log(probs + 1e-9)).sum() / np.log(len(probs)))
+            raise RuntimeError(f"{self.key} unavailable: {self.load_error}")
+        logits = self.model(self.preprocess(image))
+        if isinstance(logits, (tuple, list)):
+            logits = logits[0]
+        probs = torch.softmax(logits, dim=1)[0].detach().cpu().numpy()
+        if len(probs) != len(self.labels):
+            raise RuntimeError(f"{self.key}: output count does not match class labels")
+
+        top = int(np.argmax(probs))
+        probability_map = {self.labels[i]: round(float(probs[i]), 4) for i in range(len(self.labels))}
+        screening_score = sum(
+            float(probs[i]) for i, label in enumerate(self.labels)
+            if label.lower() in ("opmd", "cancer")
+        )
         return {
-            "label": self.LABELS[top],
+            "model": self.key,
+            "architecture": self.arch,
+            "label": self.labels[top],
             "confidence": round(float(probs[top]), 4),
-            "probabilities": {self.LABELS[i]: round(float(probs[i]), 4) for i in range(len(self.LABELS))},
-            "normalized_entropy": round(entropy, 4),  # 0 = certain, 1 = uniform
-            "needs_urgent_review": self.LABELS[top] in ("opmd", "cancer")
-                                   or float(probs[3]) >= 0.15,
+            "probabilities": probability_map,
+            "screening_score_opmd_plus_cancer": round(screening_score, 4),
+            "screening_flag": screening_score >= 0.5,
             "disclaimer": RESEARCH_DISCLAIMER,
         }
 
     def status(self):
-        return {"loaded": self.model is not None, "error": self.load_error,
-                "repo": self.repo_id, "arch": self.arch, "license": self.license}
+        return {
+            "loaded": self.model is not None,
+            "error": self.load_error,
+            "config": str(self.config_path),
+            "weights": str(self.weights_path),
+            "config_exists": self.config_path.is_file(),
+            "weights_exist": self.weights_path.is_file(),
+            "architecture": self.arch,
+            "image_size": self.image_size,
+            "labels": self.labels,
+            "license": "CC BY-NC 4.0",
+        }
+
+
+class OralLesionClassifier:
+    """Run both checkpoints separately; do not average unvalidated outputs."""
+    def __init__(self):
+        self.models = {
+            "efficientnet_b3": LocalLesionModel(
+                "efficientnet_b3", EFFICIENTNET_DIR, "effnet", 300,
+                "tf_efficientnet_b3_ns"
+            ),
+            "vit_base": LocalLesionModel(
+                "vit_base", VIT_DIR, "vit", 224,
+                "vit_base_patch16_224"
+            ),
+        }
+
+    def predict(self, image):
+        predictions, errors = {}, {}
+        for key, model in self.models.items():
+            try:
+                predictions[key] = model.predict(image)
+            except Exception as exc:
+                errors[key] = str(exc)
+
+        if not predictions:
+            raise RuntimeError(
+                "No intraoral classifier could run: " +
+                "; ".join(f"{key}: {error}" for key, error in errors.items())
+            )
+
+        primary_key = "efficientnet_b3" if "efficientnet_b3" in predictions else next(iter(predictions))
+        primary = dict(predictions[primary_key])
+        primary.update({
+            "primary_model": primary_key,
+            "model_predictions": predictions,
+            "model_errors": errors,
+            "needs_urgent_review": bool(primary["screening_flag"]),
+            "disclaimer": RESEARCH_DISCLAIMER,
+        })
+        return primary
+
+    def status(self):
+        return {
+            "models": {key: model.status() for key, model in self.models.items()},
+            "license": "CC BY-NC 4.0",
+            "note": "Each checkpoint is reported independently; no ensemble averaging.",
+        }
 
 
 lesion_classifier = OralLesionClassifier()
@@ -327,16 +589,36 @@ def safe_jsonify(data):
 
 
 def load_upload(file_storage, persist=False):
-    """Validate extension, open as RGB. Optionally save under a safe unique name."""
-    name = secure_filename(file_storage.filename or "")
+    """Validate and normalize an uploaded image; never trust its filename alone."""
+    name = secure_filename(file_storage.filename or "upload")
     ext = os.path.splitext(name)[1].lower()
     if ext not in ALLOWED_EXT:
-        raise ValueError(f"Unsupported file type '{ext}'")
+        raise ValueError(f"Unsupported file type '{ext or "<none>"}'")
+
+    raw = file_storage.read()
+    if not raw:
+        raise ValueError("Uploaded image is empty")
+    if len(raw) > app.config["MAX_CONTENT_LENGTH"]:
+        raise ValueError("Uploaded image exceeds the configured size limit")
+
+    try:
+        with Image.open(io.BytesIO(raw)) as probe:
+            probe.verify()
+        with Image.open(io.BytesIO(raw)) as source:
+            width, height = source.size
+            if width < 16 or height < 16:
+                raise ValueError("Image dimensions are too small")
+            if width * height > app.config["MAX_IMAGE_PIXELS"]:
+                raise ValueError("Image exceeds the configured pixel limit")
+            image = ImageOps.exif_transpose(source).convert("RGB")
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Invalid or unsupported image: {exc}") from exc
+
     if persist:
         path = os.path.join(app.config["UPLOAD_FOLDER"], f"{uuid.uuid4().hex}{ext}")
-        file_storage.save(path)
-        return Image.open(path).convert("RGB")
-    return Image.open(file_storage).convert("RGB")
+        # Persist a normalized image rather than the untrusted original payload.
+        image.save(path, format="JPEG", quality=95) if ext in {".jpg", ".jpeg"} else image.save(path)
+    return image
 
 
 def parse_conf(value):
@@ -426,7 +708,7 @@ def opg_detection():
             )
     except Exception as e:
         error = str(e)
-        traceback.print_exc()
+        logger.exception("OPG page request failed")
     return render_template("opg_detection.html", result=result, error=error,
                            models=OPG_MODELS, default_model=DEFAULT_OPG_MODEL)
 
@@ -490,14 +772,41 @@ def api_opg():
 
 @app.route("/api/health", methods=["GET"])
 def api_health():
-    return {
+    """Liveness/status endpoint. Does not force-load every heavyweight model."""
+    try:
+        import ultralytics
+        ultralytics_version = getattr(ultralytics, "__version__", "unknown")
+    except Exception:
+        ultralytics_version = None
+    return safe_jsonify({
         "status": "ok",
+        "application": "RMS-ORAL",
+        "version": APP_VERSION,
         "device": DEVICE,
+        "runtime": {
+            "python": sys.version.split()[0],
+            "pytorch": torch.__version__,
+            "ultralytics": ultralytics_version,
+        },
         "engine_models": decision_engine.get_model_status(),
         "opg_models": {k: m.status() for k, m in OPG_MODELS.items()},
         "lesion_classifier": lesion_classifier.status(),
-        "timestamp": datetime.now().isoformat(),
-    }
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "disclaimer": RESEARCH_DISCLAIMER,
+    })
+
+
+@app.route("/api/ready", methods=["GET"])
+def api_ready():
+    """Readiness endpoint for a deployment probe; checks configured default OPG model."""
+    ready = OPG_MODELS[DEFAULT_OPG_MODEL].load()
+    return safe_jsonify({
+        "status": "ready" if ready else "not_ready",
+        "default_opg_model": DEFAULT_OPG_MODEL,
+        "default_opg_loaded": ready,
+        "error": OPG_MODELS[DEFAULT_OPG_MODEL].load_error,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }), (200 if ready else 503)
 
 
 @app.route("/api/track/<patient_id>", methods=["GET"])
@@ -507,14 +816,30 @@ def api_track(patient_id):
                          "history": history, "count": len(history)})
 
 
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({"success": False, "error": "Upload exceeds the configured maximum size"}), 413
+
+
 if __name__ == "__main__":
     debug = os.environ.get("FLASK_DEBUG", "0") == "1"
-    print("=" * 60)
-    print("RMS-ORAL: Clinical Decision System (research build)")
-    print(f"Device: {DEVICE} | OPG default: {DEFAULT_OPG_MODEL}")
-    print("=" * 60)
-    # Warm the detectors at startup so the first request isn't slow
-    # (skip the Flask reloader's parent process in debug mode).
-    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
-        OPG_MODELS[DEFAULT_OPG_MODEL].load()
-    app.run(host="0.0.0.0", port=5005, debug=debug)
+    host = os.environ.get("FLASK_HOST", "0.0.0.0")
+    port = int(os.environ.get("FLASK_PORT", "5005"))
+    logger.info("Starting RMS-ORAL %s | device=%s | default OPG=%s", APP_VERSION, DEVICE, DEFAULT_OPG_MODEL)
+    logger.info("Model loading policy: %s", PRELOAD_OPG_MODELS)
+
+    # 'default' loads only the selected OPG model; 'all' loads both; 'none' is lazy.
+    # Avoid duplicate initialization in the Flask debug reloader parent process.
+    should_initialize = not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true"
+    if should_initialize:
+        if PRELOAD_OPG_MODELS == "all":
+            for detector in OPG_MODELS.values():
+                detector.load()
+        elif PRELOAD_OPG_MODELS == "default":
+            OPG_MODELS[DEFAULT_OPG_MODEL].load()
+        elif PRELOAD_OPG_MODELS != "none":
+            raise ValueError("PRELOAD_OPG_MODELS must be: default, all, or none")
+
+    # Flask's development server is for local testing only. Use a production WSGI
+    # server (e.g. Gunicorn/uWSGI) behind a TLS reverse proxy for deployment.
+    app.run(host=host, port=port, debug=debug, threaded=True)
