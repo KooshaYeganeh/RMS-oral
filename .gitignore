@@ -169,17 +169,11 @@ Ensure large files are excluded:
 
 ```gitignore
 # Large model files
-*.pth
-*.pt
-*.safetensors
 *.h5
 *.hdf5
 *.onnx
 *.pb
 
-# Model directories
-vit_oral_finetune_model/
-medsam_vit_b.pth
 
 # Python
 __pycache__/
@@ -204,15 +198,8 @@ Thumbs.db
 
 # Logs
 *.log
-# ========== Large ML Models ==========
-medsam_vit_b.pth
-best.pt
 
 # model folders (weights only, not code)
-models/medsam/
-models/vit_oral/
-models/vit_oral_finetune_model/
-vit_oral_finetune_model/
 
 /dist/
 /deb-build/
@@ -221,3 +208,45 @@ vit_oral_finetune_model/
 *.rpm
 *.sha256
 dist/*.deb
+
+# ==========================================
+# KYGnus / RMS-oral Build Artifacts
+# ==========================================
+
+# Python environments
+venv/
+.venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Debian / RPM packages
+/dist/
+/deb-build/
+/build/
+*.deb
+*.rpm
+*.sha256
+
+# Temporary files
+*.tmp
+*.bak
+
+# ==========================================
+# IMPORTANT:
+# Do NOT ignore ML model weights here.
+# Git LFS manages these files.
+# ==========================================
+__pycache__/
