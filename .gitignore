@@ -213,3 +213,11 @@ models/medsam/
 models/vit_oral/
 models/vit_oral_finetune_model/
 vit_oral_finetune_model/
+
+/dist/
+/deb-build/
+/build/
+*.deb
+*.rpm
+*.sha256
+dist/*.deb

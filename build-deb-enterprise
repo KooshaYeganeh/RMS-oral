@@ -1,0 +1,1347 @@
+#!/usr/bin/env bash
+#
+# RMS-ORAL Enterprise Debian Package Builder
+#
+# Includes:
+#   - YOLO26m
+#   - YOLO11n
+#   - EfficientNet-B3
+#   - ViT-Base
+#
+# Python dependencies:
+#   - NOT bundled in the DEB
+#   - Installed online from requirements.txt during package installation
+#
+# Init systems:
+#   - systemd
+#   - runit
+#   - SysV init
+#
+# Build:
+#   VERSION=2.0.0 RELEASE=2 bash ./build-deb-enterprise
+#
+# Output:
+#   dist/rms-oral_2.0.0-2_all.deb
+
+set -Eeuo pipefail
+umask 022
+
+# ============================================================
+# Configuration
+# ============================================================
+
+PACKAGE="rms-oral"
+APP_NAME="RMS-ORAL"
+DEFAULT_VERSION="2.0.0"
+DEFAULT_RELEASE="2"
+
+VERSION="${VERSION:-$DEFAULT_VERSION}"
+RELEASE="${RELEASE:-$DEFAULT_RELEASE}"
+
+MAINTAINER="KYGnus <kygnus.co@proton.me>"
+DESCRIPTION="RMS-ORAL Clinical Oral Image Analysis Platform"
+HOMEPAGE="https://kygnus.de"
+
+ARCHITECTURE="all"
+PACKAGE_VERSION="${VERSION}-${RELEASE}"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$SCRIPT_DIR"
+
+BUILD_DIR="${PROJECT_DIR}/deb-build"
+PKG_ROOT="${BUILD_DIR}/${PACKAGE}"
+
+DEBIAN_DIR="${PKG_ROOT}/DEBIAN"
+DIST_DIR="${PROJECT_DIR}/dist"
+OUTPUT_FILE="${DIST_DIR}/${PACKAGE}_${PACKAGE_VERSION}_${ARCHITECTURE}.deb"
+
+APP_INSTALL_DIR="/usr/share/${PACKAGE}"
+CONFIG_DIR="/etc/${PACKAGE}"
+DATA_DIR="/var/lib/${PACKAGE}"
+LOG_DIR="/var/log/${PACKAGE}"
+VENV_DIR="/opt/${PACKAGE}/venv"
+
+SERVICE_USER="rmsoral"
+SERVICE_GROUP="rmsoral"
+
+BIN_DIR="/usr/bin"
+BIN_FILE="${BIN_DIR}/${PACKAGE}"
+
+SYSTEMD_DIR="/lib/systemd/system"
+SYSTEMD_UNIT="${SYSTEMD_DIR}/${PACKAGE}.service"
+
+RUNIT_DIR="/etc/sv/${PACKAGE}"
+RUNIT_LINK="/etc/service/${PACKAGE}"
+
+SYSV_INIT="/etc/init.d/${PACKAGE}"
+
+# ============================================================
+# Colors and logging
+# ============================================================
+
+if [[ -t 1 ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    BLUE=$'\033[0;34m'
+    CYAN=$'\033[0;36m'
+    RESET=$'\033[0m'
+else
+    RED=""
+    GREEN=""
+    YELLOW=""
+    BLUE=""
+    CYAN=""
+    RESET=""
+fi
+
+log() {
+    printf '%b[INFO]%b %s\n' "$GREEN" "$RESET" "$*"
+}
+
+warn() {
+    printf '%b[WARN]%b %s\n' "$YELLOW" "$RESET" "$*" >&2
+}
+
+error() {
+    printf '%b[ERROR]%b %s\n' "$RED" "$RESET" "$*" >&2
+}
+
+die() {
+    error "$*"
+    exit 1
+}
+
+section() {
+    printf '\n%b============================================================%b\n' "$CYAN" "$RESET"
+    printf '%b %s%b\n' "$CYAN" "$*" "$RESET"
+    printf '%b============================================================%b\n\n' "$CYAN" "$RESET"
+}
+
+on_error() {
+    local exit_code=$?
+    error "Build failed at line ${BASH_LINENO[0]:-unknown}."
+    error "Command: ${BASH_COMMAND:-unknown}"
+    exit "$exit_code"
+}
+
+trap on_error ERR
+
+# ============================================================
+# Arguments
+# ============================================================
+
+CLEAN_ONLY="no"
+SHOW_HELP="no"
+
+while (($#)); do
+    case "$1" in
+        --clean)
+            CLEAN_ONLY="yes"
+            shift
+            ;;
+        --version)
+            [[ -n "${2:-}" ]] || die "--version requires a value"
+            VERSION="$2"
+            shift 2
+            ;;
+        --release)
+            [[ -n "${2:-}" ]] || die "--release requires a value"
+            RELEASE="$2"
+            shift 2
+            ;;
+        --help|-h)
+            SHOW_HELP="yes"
+            shift
+            ;;
+        *)
+            die "Unknown argument: $1"
+            ;;
+    esac
+done
+
+PACKAGE_VERSION="${VERSION}-${RELEASE}"
+OUTPUT_FILE="${DIST_DIR}/${PACKAGE}_${PACKAGE_VERSION}_${ARCHITECTURE}.deb"
+
+if [[ "$SHOW_HELP" == "yes" ]]; then
+    cat <<EOF
+RMS-ORAL Debian Package Builder
+
+Usage:
+  VERSION=2.0.0 RELEASE=2 bash ./build-deb-enterprise
+  bash ./build-deb-enterprise --version 2.0.0 --release 2
+  bash ./build-deb-enterprise --clean
+  bash ./build-deb-enterprise --help
+
+Output:
+  ${OUTPUT_FILE}
+
+Python dependencies are downloaded during DEB installation.
+Local AI models are included in the package.
+EOF
+    exit 0
+fi
+
+if [[ "$CLEAN_ONLY" == "yes" ]]; then
+    log "Removing previous build directories..."
+    rm -rf -- "$BUILD_DIR"
+    rm -f -- "${DIST_DIR}/${PACKAGE}_"*.deb
+    log "Clean completed."
+    exit 0
+fi
+
+# ============================================================
+# Validate version
+# ============================================================
+
+[[ "$VERSION" =~ ^[0-9][A-Za-z0-9.+:~.-]*$ ]] ||
+    die "Invalid VERSION: ${VERSION}"
+
+[[ "$RELEASE" =~ ^[0-9][A-Za-z0-9.+:~.-]*$ ]] ||
+    die "Invalid RELEASE: ${RELEASE}"
+
+# ============================================================
+# Build environment
+# ============================================================
+
+section "RMS-ORAL DEBIAN PACKAGE BUILDER"
+
+printf 'Application:       %s\n' "$APP_NAME"
+printf 'Version:           %s\n' "$PACKAGE_VERSION"
+printf 'Architecture:      %s\n' "$ARCHITECTURE"
+printf 'Python strategy:   Online installation at DEB install time\n'
+printf 'Model strategy:    Bundle local model files\n'
+printf 'Init support:      systemd, runit, SysV\n'
+printf 'Output:            %s\n\n' "$OUTPUT_FILE"
+
+[[ -f /etc/debian_version ]] ||
+    die "This builder requires a Debian-based build environment."
+
+[[ "$(id -u)" -ne 0 ]] ||
+    die "Do not run the package builder as root. Use your normal user."
+
+# ============================================================
+# Required build commands
+# ============================================================
+
+section "CHECKING BUILD TOOLS"
+
+for cmd in dpkg-deb dpkg rsync find du sha256sum bash; do
+    command -v "$cmd" >/dev/null 2>&1 ||
+        die "Required build command is missing: ${cmd}"
+done
+
+log "Build tools are available."
+
+# ============================================================
+# Project validation
+# ============================================================
+
+section "VALIDATING PROJECT"
+
+log "Checking project files..."
+
+for f in \
+    appv2.py \
+    config.py \
+    requirements.txt \
+    clinical \
+    utils \
+    models \
+    static \
+    templates
+do
+    [[ -e "${PROJECT_DIR}/${f}" ]] ||
+        die "Required project file/directory missing: ${f}"
+done
+
+[[ -s "${PROJECT_DIR}/requirements.txt" ]] ||
+    die "requirements.txt is empty."
+
+log "Application source files found."
+
+# ============================================================
+# Validate AI models
+# ============================================================
+
+section "VALIDATING AI MODELS"
+
+YOLO26M="${PROJECT_DIR}/models/opg/yolo26m/best.pt"
+YOLO11N="${PROJECT_DIR}/models/opg/yolo11n/best.pt"
+
+EFFICIENTNET_DIR="${PROJECT_DIR}/models/intraoral/efficientnet-b3/EfficientNet-B3/pooled"
+VIT_DIR="${PROJECT_DIR}/models/intraoral/vit-base/ViT-Base/pooled"
+
+[[ -s "$YOLO26M" ]] ||
+    die "YOLO26m checkpoint missing or empty: ${YOLO26M}"
+
+[[ -s "$YOLO11N" ]] ||
+    die "YOLO11n checkpoint missing or empty: ${YOLO11N}"
+
+[[ -d "$EFFICIENTNET_DIR" ]] ||
+    die "EfficientNet-B3 model directory missing: ${EFFICIENTNET_DIR}"
+
+[[ -d "$VIT_DIR" ]] ||
+    die "ViT-Base model directory missing: ${VIT_DIR}"
+
+if ! find "$EFFICIENTNET_DIR" -type f -print -quit | grep -q .; then
+    die "EfficientNet-B3 directory contains no model files."
+fi
+
+if ! find "$VIT_DIR" -type f -print -quit | grep -q .; then
+    die "ViT-Base directory contains no model files."
+fi
+
+log "YOLO26m:       $(du -h "$YOLO26M" | awk '{print $1}')"
+log "YOLO11n:       $(du -h "$YOLO11N" | awk '{print $1}')"
+log "EfficientNet:  model directory found"
+log "ViT-Base:      model directory found"
+
+# ============================================================
+# Prepare build tree
+# ============================================================
+
+section "PREPARING PACKAGE TREE"
+
+rm -rf -- "$BUILD_DIR"
+mkdir -p \
+    "$DEBIAN_DIR" \
+    "$DIST_DIR" \
+    "${PKG_ROOT}${APP_INSTALL_DIR}" \
+    "${PKG_ROOT}${CONFIG_DIR}" \
+    "${PKG_ROOT}${DATA_DIR}" \
+    "${PKG_ROOT}${LOG_DIR}" \
+    "${PKG_ROOT}/opt/${PACKAGE}" \
+    "${PKG_ROOT}${BIN_DIR}" \
+    "${PKG_ROOT}${SYSTEMD_DIR}" \
+    "${PKG_ROOT}/etc/sv/${PACKAGE}" \
+    "${PKG_ROOT}/etc/init.d" \
+    "${PKG_ROOT}/usr/share/doc/${PACKAGE}"
+
+# ============================================================
+# Copy application source
+# ============================================================
+
+section "COPYING APPLICATION"
+
+log "Copying application files..."
+
+rsync -a \
+    --exclude='.git/' \
+    --exclude='.github/' \
+    --exclude='venv/' \
+    --exclude='.venv/' \
+    --exclude='env/' \
+    --exclude='__pycache__/' \
+    --exclude='*.pyc' \
+    --exclude='*.pyo' \
+    --exclude='.pytest_cache/' \
+    --exclude='.mypy_cache/' \
+    --exclude='.ruff_cache/' \
+    --exclude='wheelhouse/' \
+    --exclude='wheels/' \
+    --exclude='dist/' \
+    --exclude='deb-build/' \
+    --exclude='build/' \
+    --exclude='*.egg-info/' \
+    --exclude='.DS_Store' \
+    --exclude='screenshots/' \
+    --exclude='*.log' \
+    --exclude='.cache/' \
+    --exclude='.cache' \
+    "${PROJECT_DIR}/" \
+    "${PKG_ROOT}${APP_INSTALL_DIR}/"
+
+# Remove any accidentally copied local virtual environment or dependency archives.
+rm -rf \
+    "${PKG_ROOT}${APP_INSTALL_DIR}/venv" \
+    "${PKG_ROOT}${APP_INSTALL_DIR}/.venv" \
+    "${PKG_ROOT}${APP_INSTALL_DIR}/wheelhouse" \
+    "${PKG_ROOT}${APP_INSTALL_DIR}/wheels"
+
+# Remove any accidental Python caches that slipped through.
+find "${PKG_ROOT}${APP_INSTALL_DIR}" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+find "${PKG_ROOT}${APP_INSTALL_DIR}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+
+# Keep configuration external to the application directory.
+install -m 0644 \
+    "${PROJECT_DIR}/config.py" \
+    "${PKG_ROOT}${CONFIG_DIR}/config.py"
+
+rm -f "${PKG_ROOT}${APP_INSTALL_DIR}/config.py"
+ln -s "${CONFIG_DIR}/config.py" \
+    "${PKG_ROOT}${APP_INSTALL_DIR}/config.py"
+
+# Ensure the model paths are included.
+[[ -s "${PKG_ROOT}${APP_INSTALL_DIR}/models/opg/yolo26m/best.pt" ]] ||
+    die "YOLO26m was not copied into the package."
+
+[[ -s "${PKG_ROOT}${APP_INSTALL_DIR}/models/opg/yolo11n/best.pt" ]] ||
+    die "YOLO11n was not copied into the package."
+
+[[ -d "${PKG_ROOT}${APP_INSTALL_DIR}/models/intraoral/efficientnet-b3/EfficientNet-B3/pooled" ]] ||
+    die "EfficientNet-B3 was not copied into the package."
+
+[[ -d "${PKG_ROOT}${APP_INSTALL_DIR}/models/intraoral/vit-base/ViT-Base/pooled" ]] ||
+    die "ViT-Base was not copied into the package."
+
+log "Application and model files copied."
+
+# ============================================================
+# Environment configuration
+# ============================================================
+
+section "CREATING ENVIRONMENT CONFIGURATION"
+
+cat > "${PKG_ROOT}${CONFIG_DIR}/rms-oral.env" <<'EOF'
+# RMS-ORAL runtime configuration
+
+RMS_ORAL_HOME=/usr/share/rms-oral
+RMS_ORAL_CONFIG=/etc/rms-oral/config.py
+RMS_ORAL_DATA_DIR=/var/lib/rms-oral
+RMS_ORAL_LOG_DIR=/var/log/rms-oral
+
+# Python environment
+VIRTUAL_ENV=/opt/rms-oral/venv
+PATH=/opt/rms-oral/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Model cache locations
+HF_HOME=/var/lib/rms-oral/huggingface
+HUGGINGFACE_HUB_CACHE=/var/lib/rms-oral/huggingface/hub
+TORCH_HOME=/var/lib/rms-oral/torch
+
+# Flask defaults
+HOST=0.0.0.0
+PORT=5005
+PYTHONUNBUFFERED=1
+EOF
+
+chmod 0644 "${PKG_ROOT}${CONFIG_DIR}/rms-oral.env"
+
+# ============================================================
+# Runtime setup script
+# ============================================================
+
+section "CREATING RUNTIME SETUP SCRIPT"
+
+cat > "${PKG_ROOT}/opt/${PACKAGE}/setup-runtime.sh" <<'EOF'
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+APP_DIR="/usr/share/rms-oral"
+CONFIG_DIR="/etc/rms-oral"
+DATA_DIR="/var/lib/rms-oral"
+LOG_DIR="/var/log/rms-oral"
+VENV_DIR="/opt/rms-oral/venv"
+
+SERVICE_USER="rmsoral"
+SERVICE_GROUP="rmsoral"
+
+log() {
+    echo "[RMS-ORAL] $*"
+}
+
+die() {
+    echo "[RMS-ORAL ERROR] $*" >&2
+    exit 1
+}
+
+[[ "$(id -u)" -eq 0 ]] ||
+    die "Run this script as root."
+
+[[ -f "${APP_DIR}/requirements.txt" ]] ||
+    die "requirements.txt not found."
+
+[[ -f "${CONFIG_DIR}/config.py" ]] ||
+    die "Configuration file not found."
+
+# ------------------------------------------------------------
+# Create service account
+# ------------------------------------------------------------
+
+if ! getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$SERVICE_GROUP"
+fi
+
+if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd \
+        --system \
+        --gid "$SERVICE_GROUP" \
+        --home-dir "$DATA_DIR" \
+        --no-create-home \
+        --shell /usr/sbin/nologin \
+        "$SERVICE_USER"
+fi
+
+# ------------------------------------------------------------
+# Create persistent directories
+# ------------------------------------------------------------
+
+install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 \
+    "$DATA_DIR" \
+    "$LOG_DIR" \
+    "$DATA_DIR/uploads" \
+    "$DATA_DIR/reports" \
+    "$DATA_DIR/huggingface" \
+    "$DATA_DIR/torch"
+
+# ------------------------------------------------------------
+# Create or preserve Python virtual environment
+# ------------------------------------------------------------
+
+if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+    log "Creating Python virtual environment..."
+
+    mkdir -p "$(dirname "$VENV_DIR")"
+
+    python3 -m venv "$VENV_DIR" ||
+        die "Could not create Python virtual environment. Install python3-venv."
+fi
+
+[[ -x "${VENV_DIR}/bin/python" ]] ||
+    die "Python virtual environment is not functional."
+
+# ------------------------------------------------------------
+# Install Python dependencies online
+# ------------------------------------------------------------
+
+log "Upgrading pip..."
+
+"${VENV_DIR}/bin/python" -m pip install --upgrade pip ||
+    die "Could not upgrade pip. Check internet connectivity."
+
+log "Installing RMS-ORAL Python dependencies from PyPI..."
+
+PIP_DISABLE_PIP_VERSION_CHECK=1 \
+PIP_NO_CACHE_DIR=1 \
+"${VENV_DIR}/bin/python" -m pip install \
+    --upgrade \
+    -r "${APP_DIR}/requirements.txt" ||
+    die "Python dependency installation failed. Check internet connectivity and requirements.txt."
+
+# ------------------------------------------------------------
+# Permissions
+# ------------------------------------------------------------
+
+chown -R root:root "$APP_DIR"
+chmod -R a+rX "$APP_DIR"
+
+chown -R root:root "$CONFIG_DIR"
+chmod 0755 "$CONFIG_DIR"
+chmod 0644 "$CONFIG_DIR/config.py"
+chmod 0644 "$CONFIG_DIR/rms-oral.env"
+
+chown -R "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR" "$LOG_DIR"
+
+log "Runtime setup completed."
+EOF
+
+chmod 0755 "${PKG_ROOT}/opt/${PACKAGE}/setup-runtime.sh"
+
+# ============================================================
+# Application launcher
+# ============================================================
+
+section "CREATING APPLICATION LAUNCHER"
+
+cat > "${PKG_ROOT}${BIN_FILE}" <<'EOF'
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+APP_DIR="/usr/share/rms-oral"
+VENV_DIR="/opt/rms-oral/venv"
+ENV_FILE="/etc/rms-oral/rms-oral.env"
+
+if [[ -f "$ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+fi
+
+cd "$APP_DIR"
+
+exec "${VENV_DIR}/bin/python" "${APP_DIR}/appv2.py" "$@"
+EOF
+
+chmod 0755 "${PKG_ROOT}${BIN_FILE}"
+
+# ============================================================
+# systemd service
+# ============================================================
+
+section "CREATING SYSTEMD SERVICE"
+
+cat > "${PKG_ROOT}${SYSTEMD_UNIT}" <<'EOF'
+[Unit]
+Description=RMS-ORAL Clinical Oral Image Analysis Platform
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+User=rmsoral
+Group=rmsoral
+
+WorkingDirectory=/usr/share/rms-oral
+
+EnvironmentFile=-/etc/rms-oral/rms-oral.env
+
+ExecStart=/usr/bin/rms-oral
+
+Restart=on-failure
+RestartSec=5
+
+UMask=0027
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+ReadWritePaths=/var/lib/rms-oral
+ReadWritePaths=/var/log/rms-oral
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+chmod 0644 "${PKG_ROOT}${SYSTEMD_UNIT}"
+
+# ============================================================
+# runit service
+# ============================================================
+
+section "CREATING RUNIT SERVICE"
+
+cat > "${PKG_ROOT}/etc/sv/${PACKAGE}/run" <<'EOF'
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+APP_DIR="/usr/share/rms-oral"
+ENV_FILE="/etc/rms-oral/rms-oral.env"
+
+if [[ -f "$ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    set +a
+fi
+
+cd "$APP_DIR"
+
+exec chpst -u rmsoral:rmsoral \
+    /usr/bin/rms-oral
+EOF
+
+chmod 0755 "${PKG_ROOT}/etc/sv/${PACKAGE}/run"
+
+mkdir -p "${PKG_ROOT}/etc/sv/${PACKAGE}/log"
+
+cat > "${PKG_ROOT}/etc/sv/${PACKAGE}/log/run" <<'EOF'
+#!/usr/bin/env bash
+
+exec svlogd -tt /var/log/rms-oral
+EOF
+
+chmod 0755 "${PKG_ROOT}/etc/sv/${PACKAGE}/log/run"
+
+# ============================================================
+# SysV init service
+# ============================================================
+
+section "CREATING SYSV INIT SERVICE"
+
+cat > "${PKG_ROOT}/etc/init.d/${PACKAGE}" <<'EOF'
+#!/bin/sh
+
+### BEGIN INIT INFO
+# Provides:          rms-oral
+# Required-Start:    $network
+# Required-Stop:     $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: RMS-ORAL Clinical Analysis Platform
+### END INIT INFO
+
+NAME="rms-oral"
+DAEMON="/usr/bin/rms-oral"
+PIDFILE="/run/${NAME}.pid"
+USER="rmsoral"
+GROUP="rmsoral"
+ENV_FILE="/etc/rms-oral/rms-oral.env"
+
+. /lib/lsb/init-functions
+
+if [ -f "$ENV_FILE" ]; then
+    set -a
+    . "$ENV_FILE"
+    set +a
+fi
+
+start_service() {
+    log_daemon_msg "Starting RMS-ORAL"
+
+    start-stop-daemon \
+        --start \
+        --quiet \
+        --background \
+        --make-pidfile \
+        --pidfile "$PIDFILE" \
+        --chuid "${USER}:${GROUP}" \
+        --chdir /usr/share/rms-oral \
+        --startas /bin/bash -- -c 'exec /usr/bin/rms-oral >> /var/log/rms-oral/rms-oral.log 2>&1'
+
+    log_end_msg $?
+}
+
+stop_service() {
+    log_daemon_msg "Stopping RMS-ORAL"
+
+    start-stop-daemon \
+        --stop \
+        --quiet \
+        --retry TERM/30/KILL/5 \
+        --pidfile "$PIDFILE"
+
+    RESULT=$?
+    rm -f "$PIDFILE"
+
+    log_end_msg "$RESULT"
+}
+
+case "$1" in
+    start)
+        start_service
+        ;;
+    stop)
+        stop_service
+        ;;
+    restart|force-reload)
+        stop_service || true
+        start_service
+        ;;
+    status)
+        status_of_proc -p "$PIDFILE" "$DAEMON" "$NAME"
+        exit $?
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}"
+        exit 2
+        ;;
+esac
+
+exit 0
+EOF
+
+chmod 0755 "${PKG_ROOT}/etc/init.d/${PACKAGE}"
+
+# ============================================================
+# Service manager
+# ============================================================
+
+section "CREATING SERVICE MANAGER"
+
+cat > "${PKG_ROOT}/opt/${PACKAGE}/service-manager.sh" <<'EOF'
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+SERVICE="rms-oral"
+SYSTEMD_UNIT="/lib/systemd/system/${SERVICE}.service"
+RUNIT_DIR="/etc/sv/${SERVICE}"
+RUNIT_LINK="/etc/service/${SERVICE}"
+SYSV_INIT="/etc/init.d/${SERVICE}"
+
+log() {
+    echo "[RMS-ORAL] $*"
+}
+
+warn() {
+    echo "[RMS-ORAL WARNING] $*" >&2
+}
+
+die() {
+    echo "[RMS-ORAL ERROR] $*" >&2
+    exit 1
+}
+
+detect_init() {
+    local pid1
+
+    pid1="$(ps -p 1 -o comm= 2>/dev/null | tr -d ' ')"
+
+    case "$pid1" in
+        systemd)
+            echo systemd
+            ;;
+        runit)
+            echo runit
+            ;;
+        *)
+            if [[ -x "$SYSV_INIT" ]] &&
+               command -v service >/dev/null 2>&1; then
+                echo sysv
+            else
+                echo unknown
+            fi
+            ;;
+    esac
+}
+
+enable_service() {
+    case "$INIT" in
+        systemd)
+            command -v systemctl >/dev/null 2>&1 ||
+                die "systemctl is unavailable."
+
+            systemctl daemon-reload
+            systemctl enable "$SERVICE"
+            ;;
+        runit)
+            command -v chpst >/dev/null 2>&1 ||
+                die "runit/chpst is not installed."
+
+            [[ -d "$RUNIT_DIR" ]] ||
+                die "runit service directory is missing."
+
+            mkdir -p /etc/service
+            ln -sfn "$RUNIT_DIR" "$RUNIT_LINK"
+            ;;
+        sysv)
+            command -v update-rc.d >/dev/null 2>&1 ||
+                die "update-rc.d is unavailable."
+
+            update-rc.d "$SERVICE" defaults
+            ;;
+        *)
+            warn "No supported init system detected. Service was not enabled."
+            return 1
+            ;;
+    esac
+}
+
+start_service() {
+    case "$INIT" in
+        systemd)
+            systemctl start "$SERVICE"
+            ;;
+        runit)
+            command -v sv >/dev/null 2>&1 ||
+                die "runit sv command is unavailable."
+
+            mkdir -p /etc/service
+            ln -sfn "$RUNIT_DIR" "$RUNIT_LINK"
+            sv up "$RUNIT_LINK"
+            ;;
+        sysv)
+            service "$SERVICE" start
+            ;;
+        *)
+            warn "Cannot start service: unsupported init system."
+            return 1
+            ;;
+    esac
+}
+
+stop_service() {
+    case "$INIT" in
+        systemd)
+            systemctl stop "$SERVICE" || true
+            ;;
+        runit)
+            if [[ -L "$RUNIT_LINK" || -d "$RUNIT_LINK" ]]; then
+                sv down "$RUNIT_LINK" || true
+            fi
+            ;;
+        sysv)
+            service "$SERVICE" stop || true
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+disable_service() {
+    case "$INIT" in
+        systemd)
+            systemctl disable "$SERVICE" || true
+            systemctl daemon-reload || true
+            ;;
+        runit)
+            if [[ -L "$RUNIT_LINK" || -d "$RUNIT_LINK" ]]; then
+                sv down "$RUNIT_LINK" || true
+                rm -f "$RUNIT_LINK"
+            fi
+            ;;
+        sysv)
+            update-rc.d -f "$SERVICE" remove || true
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+INIT="$(detect_init)"
+
+case "${1:-}" in
+    detect)
+        echo "$INIT"
+        ;;
+    enable)
+        enable_service
+        ;;
+    start)
+        start_service
+        ;;
+    stop)
+        stop_service
+        ;;
+    restart)
+        stop_service
+        start_service
+        ;;
+    disable)
+        disable_service
+        ;;
+    status)
+        case "$INIT" in
+            systemd)
+                systemctl status "$SERVICE"
+                ;;
+            runit)
+                sv status "$RUNIT_LINK"
+                ;;
+            sysv)
+                service "$SERVICE" status
+                ;;
+            *)
+                die "Unsupported init system."
+                ;;
+        esac
+        ;;
+    *)
+        echo "Usage: $0 {detect|enable|start|stop|restart|disable|status}"
+        exit 2
+        ;;
+esac
+EOF
+
+chmod 0755 "${PKG_ROOT}/opt/${PACKAGE}/service-manager.sh"
+
+# ============================================================
+# Debian control file
+# ============================================================
+
+section "CREATING DEBIAN CONTROL FILE"
+
+cat > "${DEBIAN_DIR}/control" <<EOF
+Package: ${PACKAGE}
+Version: ${PACKAGE_VERSION}
+Section: science
+Priority: optional
+Architecture: ${ARCHITECTURE}
+Maintainer: ${MAINTAINER}
+Homepage: ${HOMEPAGE}
+Depends: python3 (>= 3.10), python3-venv, python3-pip, ca-certificates, curl, procps, adduser, lsb-base, init-system-helpers
+Description: ${DESCRIPTION}
+ RMS-ORAL is a clinical oral image analysis platform.
+ Includes local YOLO26m, YOLO11n, EfficientNet-B3 and ViT-Base
+ model assets. Python dependencies are installed from PyPI
+ during package configuration.
+EOF
+
+# ============================================================
+# Debian conffiles
+# ============================================================
+
+cat > "${DEBIAN_DIR}/conffiles" <<EOF
+${CONFIG_DIR}/config.py
+${CONFIG_DIR}/rms-oral.env
+EOF
+
+# ============================================================
+# postinst
+# ============================================================
+
+section "CREATING POST-INSTALLATION SCRIPT"
+
+cat > "${DEBIAN_DIR}/postinst" <<'EOF'
+#!/bin/sh
+
+set -e
+
+PACKAGE="rms-oral"
+SETUP="/opt/rms-oral/setup-runtime.sh"
+SERVICE_MANAGER="/opt/rms-oral/service-manager.sh"
+
+case "${1:-}" in
+    configure)
+        echo
+        echo "============================================================"
+        echo " RMS-ORAL installation configuration"
+        echo "============================================================"
+        echo
+
+        if [ ! -x "$SETUP" ]; then
+            echo "ERROR: RMS-ORAL runtime setup script is missing." >&2
+            exit 1
+        fi
+
+        # Dependency installation is required. A failure must be
+        # reported to dpkg so the administrator can retry later.
+        "$SETUP"
+
+        # Service activation is separate from dependency installation.
+        # Do not fail package configuration solely because the package
+        # is being installed in a container or unsupported init system.
+        if [ -x "$SERVICE_MANAGER" ]; then
+            if "$SERVICE_MANAGER" enable; then
+                "$SERVICE_MANAGER" start || \
+                    echo "WARNING: RMS-ORAL service could not be started."
+            else
+                echo "WARNING: RMS-ORAL service could not be enabled."
+            fi
+        fi
+
+        echo
+        echo "RMS-ORAL package configuration completed."
+        echo "Application: http://localhost:5005"
+        echo
+        ;;
+esac
+
+exit 0
+EOF
+
+chmod 0755 "${DEBIAN_DIR}/postinst"
+
+# ============================================================
+# prerm
+# ============================================================
+
+cat > "${DEBIAN_DIR}/prerm" <<'EOF'
+#!/bin/sh
+
+set -e
+
+SERVICE_MANAGER="/opt/rms-oral/service-manager.sh"
+
+case "${1:-}" in
+    remove|deconfigure)
+        if [ -x "$SERVICE_MANAGER" ]; then
+            "$SERVICE_MANAGER" stop || true
+        fi
+        ;;
+esac
+
+exit 0
+EOF
+
+chmod 0755 "${DEBIAN_DIR}/prerm"
+
+# ============================================================
+# postrm
+# ============================================================
+
+cat > "${DEBIAN_DIR}/postrm" <<'EOF'
+#!/bin/sh
+
+set -e
+
+SERVICE_MANAGER="/opt/rms-oral/service-manager.sh"
+
+case "${1:-}" in
+    remove|purge)
+        if [ -x "$SERVICE_MANAGER" ]; then
+            "$SERVICE_MANAGER" disable || true
+        fi
+        ;;
+esac
+
+if [ "${1:-}" = "purge" ]; then
+    # Persistent application data and configuration are intentionally
+    # retained. Remove them manually if complete data removal is wanted.
+    echo "RMS-ORAL configuration and data have been preserved."
+fi
+
+exit 0
+EOF
+
+chmod 0755 "${DEBIAN_DIR}/postrm"
+
+# ============================================================
+# Documentation
+# ============================================================
+
+section "CREATING PACKAGE DOCUMENTATION"
+
+cat > "${PKG_ROOT}/usr/share/doc/${PACKAGE}/README.Debian" <<'EOF'
+RMS-ORAL
+========
+
+Application
+-----------
+
+RMS-ORAL Clinical Oral Image Analysis Platform.
+
+Web interface:
+    http://localhost:5005
+
+Application directory:
+    /usr/share/rms-oral
+
+Configuration:
+    /etc/rms-oral/config.py
+    /etc/rms-oral/rms-oral.env
+
+Python virtual environment:
+    /opt/rms-oral/venv
+
+Persistent data:
+    /var/lib/rms-oral
+
+Logs:
+    /var/log/rms-oral
+
+AI models included
+------------------
+
+OPG:
+    models/opg/yolo26m/best.pt
+    models/opg/yolo11n/best.pt
+
+Intraoral:
+    models/intraoral/efficientnet-b3/EfficientNet-B3/pooled/
+    models/intraoral/vit-base/ViT-Base/pooled/
+
+Python dependencies
+-------------------
+
+Python packages are downloaded from PyPI during package installation
+using the packaged requirements.txt file.
+
+Internet connectivity is required during initial configuration.
+
+If dependency installation fails, restore internet connectivity and run:
+
+    sudo dpkg --configure -a
+
+Service management
+------------------
+
+The package supports systemd, runit and SysV init.
+
+Service commands:
+
+    sudo /opt/rms-oral/service-manager.sh status
+    sudo /opt/rms-oral/service-manager.sh start
+    sudo /opt/rms-oral/service-manager.sh stop
+    sudo /opt/rms-oral/service-manager.sh restart
+
+Upgrade behavior
+----------------
+
+Application files are replaced during upgrades.
+
+The following are preserved:
+
+    /etc/rms-oral/config.py
+    /etc/rms-oral/rms-oral.env
+    /var/lib/rms-oral/
+    /var/log/rms-oral/
+    /opt/rms-oral/venv/
+
+Uninstallation
+--------------
+
+Removing the package does not automatically delete configuration,
+application data, logs, or the Python virtual environment.
+EOF
+
+chmod 0644 "${PKG_ROOT}/usr/share/doc/${PACKAGE}/README.Debian"
+
+# ============================================================
+# Ownership and permissions
+# ============================================================
+#
+# NOTE: We intentionally DO NOT run `chown -R root:root "$PKG_ROOT"`.
+#
+# `dpkg-deb --build --root-owner-group` (used later in this script)
+# rewrites every file inside the resulting archive to be owned by
+# root:root regardless of the on-disk owner. That is exactly what
+# --root-owner-group is for, and it is safe to run as a normal user.
+#
+# The previous `chown -R root:root` call failed because:
+#   - chown requires CAP_CHOWN (i.e. root) for anything not already
+#     owned by the invoking user; and
+#   - some files under models/.../.cache/huggingface were owned by
+#     a different UID, so they could not be chowned by this user.
+#
+# See Debian Policy 5.6.1 and dpkg-deb(1) for --root-owner-group.
+
+section "SETTING PACKAGE PERMISSIONS"
+
+# Note: no chown of $PKG_ROOT here. --root-owner-group handles it.
+
+chmod 0755 "${PKG_ROOT}${BIN_FILE}"
+chmod 0755 "${PKG_ROOT}/opt/${PACKAGE}/setup-runtime.sh"
+chmod 0755 "${PKG_ROOT}/opt/${PACKAGE}/service-manager.sh"
+chmod 0755 "${PKG_ROOT}/etc/init.d/${PACKAGE}"
+chmod 0755 "${PKG_ROOT}/etc/sv/${PACKAGE}/run"
+chmod 0755 "${PKG_ROOT}/etc/sv/${PACKAGE}/log/run"
+
+chmod 0644 "${DEBIAN_DIR}/control"
+chmod 0644 "${DEBIAN_DIR}/conffiles"
+
+# ============================================================
+# Exclusion verification
+# ============================================================
+
+section "VERIFYING PACKAGE CONTENTS"
+
+if find "$PKG_ROOT" \
+    \( -path '*/wheelhouse/*' -o -path '*/wheels/*' \) \
+    -type f -print -quit | grep -q .; then
+    die "Unexpected bundled wheelhouse or wheel files detected."
+fi
+
+if find "$PKG_ROOT" \
+    \( -path '*/.cache/huggingface/*' -o -path '*/.cache/huggingface' \) \
+    -print -quit 2>/dev/null | grep -q .; then
+    die "Unexpected HuggingFace cache directory detected in package."
+fi
+
+if find "$PKG_ROOT" \
+    \( -name '*.whl' -o -name '*.tar.gz' \) \
+    -type f -print -quit | grep -q .; then
+    warn "Archive files detected in package. Review whether they are required application assets."
+fi
+
+log "Checking required model assets in package..."
+
+find "${PKG_ROOT}${APP_INSTALL_DIR}/models" -type f \
+    \( -name '*.pt' -o -name '*.pth' -o -name '*.safetensors' \
+       -o -name '*.onnx' -o -name '*.bin' -o -name '*.json' \
+       -o -name '*.yaml' -o -name '*.yml' \) \
+    -print | sort
+
+# ============================================================
+# Package size
+# ============================================================
+
+section "PACKAGE SIZE"
+
+INSTALLED_SIZE="$(du -sk "$PKG_ROOT" | awk '{print $1}')"
+
+sed -i "/^Architecture:/a Installed-Size: ${INSTALLED_SIZE}" \
+    "${DEBIAN_DIR}/control"
+
+log "Installed size: ${INSTALLED_SIZE} KB"
+
+# ============================================================
+# Build DEB
+# ============================================================
+
+section "BUILDING DEBIAN PACKAGE"
+
+rm -f -- "$OUTPUT_FILE"
+
+dpkg-deb --build --root-owner-group "$PKG_ROOT" "$OUTPUT_FILE"
+
+[[ -s "$OUTPUT_FILE" ]] ||
+    die "DEB package was not created."
+
+# ============================================================
+# Package validation
+# ============================================================
+
+section "VALIDATING GENERATED PACKAGE"
+
+dpkg-deb --info "$OUTPUT_FILE"
+
+log "Checking package architecture..."
+dpkg-deb -f "$OUTPUT_FILE" Architecture
+
+log "Checking packaged model files..."
+
+PACKAGE_CONTENTS="$(dpkg-deb --fsys-tarfile "$OUTPUT_FILE" | tar -tf -)"
+
+for required in \
+    "usr/share/rms-oral/models/opg/yolo26m/best.pt" \
+    "usr/share/rms-oral/models/opg/yolo11n/best.pt" \
+    "usr/share/rms-oral/models/intraoral/efficientnet-b3/EfficientNet-B3/pooled" \
+    "usr/share/rms-oral/models/intraoral/vit-base/ViT-Base/pooled"
+do
+    if ! grep -Fq "$required" <<< "$PACKAGE_CONTENTS"; then
+        die "Required model path missing from DEB: ${required}"
+    fi
+done
+
+if grep -Eq '(^|/)wheelhouse/|\.whl$' <<< "$PACKAGE_CONTENTS"; then
+    die "DEB unexpectedly contains wheelhouse or wheel files."
+fi
+
+if grep -Eq '(^|/)\.cache/huggingface(/|$)' <<< "$PACKAGE_CONTENTS"; then
+    die "DEB unexpectedly contains HuggingFace cache directory."
+fi
+
+# ============================================================
+# SHA256 checksum
+# ============================================================
+
+section "GENERATING CHECKSUM"
+
+(
+    cd "$DIST_DIR"
+    sha256sum "$(basename "$OUTPUT_FILE")" \
+        > "$(basename "$OUTPUT_FILE").sha256"
+)
+
+# ============================================================
+# Final report
+# ============================================================
+
+section "BUILD COMPLETED"
+
+printf '%bPackage:%b       %s\n' "$GREEN" "$RESET" "$PACKAGE"
+printf '%bVersion:%b       %s\n' "$GREEN" "$RESET" "$PACKAGE_VERSION"
+printf '%bArchitecture:%b  %s\n' "$GREEN" "$RESET" "$ARCHITECTURE"
+printf '%bDEB file:%b      %s\n' "$GREEN" "$RESET" "$OUTPUT_FILE"
+printf '%bSize:%b          %s\n' "$GREEN" "$RESET" "$(du -h "$OUTPUT_FILE" | awk '{print $1}')"
+printf '%bChecksum:%b      %s\n' "$GREEN" "$RESET" "${OUTPUT_FILE}.sha256"
+
+echo
+echo "Included AI models:"
+echo "  - YOLO26m"
+echo "  - YOLO11n"
+echo "  - EfficientNet-B3"
+echo "  - ViT-Base"
+
+echo
+echo "Python dependencies:"
+echo "  - Not bundled in the DEB"
+echo "  - Downloaded from PyPI during installation"
+
+echo
+echo "Supported init systems:"
+echo "  - systemd"
+echo "  - runit"
+echo "  - SysV init"
+
+echo
+echo "To install:"
+echo "  sudo apt install ./${OUTPUT_FILE#"$PROJECT_DIR"/}"
+echo
+echo "Or:"
+echo "  sudo dpkg -i ${OUTPUT_FILE}"
+echo
+echo "If dependency installation fails because of network connectivity:"
+echo "  sudo dpkg --configure -a"
+echo
